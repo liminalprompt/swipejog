@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex,nofollow">
+<meta name="theme-color" content="#17181a">
+<title>Library</title>
+<link rel="manifest" href="/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body class="viewer">
+<div class="stage" id="stage">
+  <div class="phone" id="phone"><div class="screen" id="screen">
+    <div class="card"><div class="slide"><video muted loop playsinline preload="auto"></video></div></div>
+    <div class="card"><div class="slide"><video muted loop playsinline preload="auto"></video></div></div>
+    <div class="card"><div class="slide"><video muted loop playsinline preload="auto"></video></div></div>
+  </div></div>
+</div>
+<div class="bar">
+  <button type="button" class="caption" id="caption" aria-haspopup="dialog"><span id="when">Loading…</span><span class="sub" id="sub"></span></button>
+  <button type="button" id="only" aria-pressed="false" hidden>Specs only</button>
+  <button type="button" id="order">Shuffle</button>
+  <button type="button" class="icon" id="sound" aria-label="Turn sound on"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 9.5h3.5L12 6v12l-4.5-3.5H4z" fill="currentColor"/><path class="wave" d="M15.5 9a4.2 4.2 0 010 6M18 6.5a7.8 7.8 0 010 11"/><path class="mute" d="M16 9.5l5 5M21 9.5l-5 5"/></svg></button>
+</div>
+<button type="button" class="start primary" id="start" hidden>Tap to start</button>
+<p class="toast" id="toast" role="status" hidden></p>
+<div class="empty" id="empty" hidden><h1 id="emptyTitle">No clips yet</h1><p id="emptyNote"></p></div>
+<dialog id="dates" aria-label="Jump to a month"></dialog>
+<script type="module" src="/viewer.js"></script>
+</body>
+</html>

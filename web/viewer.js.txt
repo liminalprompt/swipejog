@@ -1,0 +1,278 @@
+// The swipeable viewer. One gesture moves through clips: up for next, down for back.
+// Spectacles clips get the round view, which stays level while the phone turns. Everything else plays as normal video.
+const $ = (id) => document.getElementById(id);
+const stage = $('stage'), phone = $('phone'), screenEl = $('screen');
+const calm = matchMedia('(prefers-reduced-motion: reduce)').matches;
+const full = matchMedia('(pointer:coarse) and (max-width:820px), (pointer:coarse) and (max-height:500px)').matches;   // a real phone is the screen
+document.body.classList.toggle('full', full);
+
+let all = [], order = [], pos = 0, byDate = false, only = false, muted = true, busy = false, paused = false;
+let roundView = true, zone;
+const cards = [...document.querySelectorAll('.card')].map((el) => ({ el, slide: el.firstElementChild, video: el.querySelector('video'), clip: null, warm: false }));
+let cur = 0;
+const now = () => order[pos];
+const isRound = (c) => !!c && roundView && c.w >= 1000 && c.w === c.h;
+
+/* ---------- Order ---------- */
+function shuffle(list) {
+  const a = list.slice();
+  for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; }
+  for (let i = 1; i < a.length - 1; i++) {        // avoid two clips from the same day in a row where possible
+    if (day(a[i]) !== day(a[i - 1])) continue;
+    const j = a.findIndex((c, k) => k > i && day(c) !== day(a[i - 1]));
+    if (j > 0) [a[i], a[j]] = [a[j], a[i]];
+  }
+  return a;
+}
+const day = (c) => c.name.slice(0, 10);
+function arrange(keep) {                          // rebuild the order without leaving the clip on screen
+  const pool = only ? all.filter(isRound) : all;
+  if (byDate) { order = pool.slice(); pos = Math.max(0, order.indexOf(keep)); }
+  else { order = shuffle(pool.filter((c) => c !== keep)); if (pool.includes(keep)) order.unshift(keep); pos = 0; }
+}
+
+/* ---------- Cards ---------- */
+let sw = 0, sh = 0, D = 0;
+function measure() {
+  if (!full) phone.style.setProperty('--ph', Math.max(180, (Math.min(stage.clientWidth, stage.clientHeight) - 14) / 1.107) + 'px');   // fits at any angle
+  sw = screenEl.clientWidth; sh = screenEl.clientHeight; D = Math.ceil(Math.hypot(sw, sh)) + 2;
+  cards.forEach(size);
+}
+function size(card) {
+  const r = isRound(card.clip);
+  card.el.classList.toggle('round', r);
+  card.el.classList.toggle('framed', r && card.clip.w > 1100);
+  card.el.style.width = (r ? D : sw) + 'px'; card.el.style.height = (r ? D : sh) + 'px';
+}
+function load(card, clip, warm) {
+  const src = '/clips/' + clip.name;
+  card.clip = clip; card.warm = warm; size(card);
+  card.video.muted = warm || muted;
+  if (card.video.getAttribute('src') !== src) card.video.src = src;
+  else if (!warm) card.video.currentTime = 0;
+  card.video.play().catch(() => {});              // a warm card is paused again as soon as its first frame is ready
+}
+cards.forEach((c) => c.video.addEventListener('playing', () => { if (c.warm) c.video.pause(); }));
+cards.forEach((c) => c.video.addEventListener('error', () => { if (c === cards[cur] && c.clip) say('This clip could not be played. Swipe to the next one.'); }));
+// Newer Spectacles save HEVC video. Browsers without it play the sound over a black picture and report no error.
+function checkPicture(card) { if (card === cards[cur] && card.video.readyState > 0 && !card.video.videoWidth) say('This browser cannot show this clip. Try Safari or Chrome on another device.'); }
+cards.forEach((c) => c.video.addEventListener('loadedmetadata', () => checkPicture(c)));
+function slideTo(card, y, animate) {
+  card.slide.style.transition = animate && !calm ? 'transform 320ms cubic-bezier(.22,.8,.24,1)' : 'none';
+  card.slide.style.transform = `translateY(${y}px)`;
+}
+function warmUp() {
+  const want = [order[pos + 1], order[pos - 1]].filter(Boolean);
+  const spare = cards.filter((c, i) => i !== cur);
+  const need = want.filter((clip) => !spare.some((c) => c.clip === clip));
+  for (const c of spare) if (!want.includes(c.clip) && need.length) load(c, need.shift(), true);
+}
+function show(clip, dir) {
+  const a = cards[cur];
+  let bi = cards.findIndex((c, i) => i !== cur && c.clip === clip);
+  if (bi < 0) bi = cards.findIndex((c, i) => i !== cur);
+  const b = cards[bi];
+  busy = true; paused = false;
+  load(b, clip, false);
+  b.el.style.visibility = 'visible';
+  slideTo(b, dir * D, false); b.el.getBoundingClientRect();
+  slideTo(a, -dir * D, true); slideTo(b, 0, true);
+  cur = bi; describe(); checkPicture(b);
+  setTimeout(() => { a.video.pause(); a.warm = true; a.el.style.visibility = 'hidden'; busy = false; warmUp(); }, calm ? 0 : 340);
+}
+function go(dir) {
+  if (busy || !order.length || !$('start').hidden) return;
+  if (!byDate && dir > 0 && pos === order.length - 1 && order.length > 1) {      // the shuffle never runs out
+    order = order.concat(shuffle(order.filter((c) => c !== now())));
+  }
+  const next = order[pos + dir];
+  if (!next) {
+    if (calm) return;
+    busy = true; slideTo(cards[cur], -dir * 40, true);
+    setTimeout(() => { slideTo(cards[cur], 0, true); busy = false; }, 160);
+    return;
+  }
+  learned(); pos += dir; show(next, dir);
+}
+function togglePlay() {
+  const v = cards[cur].video; paused = !paused;
+  if (paused) v.pause(); else v.play().catch(() => {});
+}
+
+/* ---------- Words and buttons ---------- */
+const fmt = (o) => new Intl.DateTimeFormat([], { ...o, timeZone: zone });
+let dateFmt, timeFmt, monthFmt;
+function describe() {
+  const c = now(); if (!c) return;
+  const d = new Date(c.t * 1000);
+  $('when').textContent = c.t ? dateFmt.format(d) : 'Date unknown';
+  $('sub').textContent = [c.t ? timeFmt.format(d) : '', byDate ? `${pos + 1} of ${order.length}` : ''].filter(Boolean).join(' · ');
+  $('caption').setAttribute('aria-label', `${$('when').textContent}, ${$('sub').textContent}. Jump to a month`);
+  phone.classList.toggle('spins', !full && isRound(c));
+  if (!isRound(c)) target = Math.round(theta / 360) * 360;
+  history.replaceState(null, '', '#' + c.name);
+}
+let toastTimer;
+function say(msg, ms = 5000) { $('toast').textContent = msg; $('toast').hidden = false; clearTimeout(toastTimer); toastTimer = setTimeout(() => { $('toast').hidden = true; }, ms); }
+function learned() { $('toast').hidden = true; try { localStorage.setItem('sj-hint', '1'); } catch { /* private window */ } }
+function hint() {
+  try { if (localStorage.getItem('sj-hint')) return; } catch { /* private window */ }
+  say(full ? 'Swipe up for the next clip' : 'Scroll or press ↓ for the next clip' + (isRound(now()) ? '. Drag the phone to spin it' : ''), 8000);
+}
+function setOrder(value) { byDate = value; $('order').textContent = byDate ? 'By date' : 'Shuffle'; $('order').setAttribute('aria-label', byDate ? 'Playing by date. Switch to shuffle' : 'Playing in shuffle. Switch to date order'); }
+$('order').addEventListener('click', () => { if (busy) return; const c = now(); setOrder(!byDate); arrange(c); describe(); warmUp(); });
+$('only').addEventListener('click', () => {
+  if (busy) return;
+  only = !only; $('only').setAttribute('aria-pressed', String(only));
+  const c = now(); arrange(c);
+  if (now() !== c) show(now(), 1); else { describe(); warmUp(); }
+});
+$('sound').addEventListener('click', () => {
+  muted = !muted; cards[cur].video.muted = muted;
+  $('sound').classList.toggle('on', !muted); $('sound').setAttribute('aria-label', muted ? 'Turn sound on' : 'Turn sound off');
+});
+$('caption').addEventListener('click', () => {
+  const box = $('dates'), years = new Map(), pool = only ? all.filter(isRound) : all;
+  for (const c of pool) {
+    if (!c.t) continue;
+    const parts = Object.fromEntries(monthFmt.formatToParts(new Date(c.t * 1000)).map((p) => [p.type, p.value]));
+    if (!years.has(parts.year)) years.set(parts.year, new Map());
+    const months = years.get(parts.year);
+    if (!months.has(parts.month)) months.set(parts.month, { first: c, count: 0 });
+    months.get(parts.month).count++;
+  }
+  box.replaceChildren();
+  for (const [year, months] of years) {
+    const h = document.createElement('h2'), grid = document.createElement('div');
+    h.textContent = year; grid.className = 'months';
+    for (const [month, { first, count }] of months) {
+      const b = document.createElement('button'), n = document.createElement('small');
+      b.type = 'button'; b.textContent = month; n.textContent = count + (count === 1 ? ' clip' : ' clips'); b.append(n);
+      b.addEventListener('click', () => { box.close(); if (busy) return; const c = now(); setOrder(true); arrange(first); if (first !== c) show(first, 1); else describe(); });
+      grid.append(b);
+    }
+    box.append(h, grid);
+  }
+  if (years.size) box.showModal();
+});
+$('dates').addEventListener('click', (e) => { if (e.target === $('dates')) $('dates').close(); });
+
+/* ---------- Touch, mouse and keys ---------- */
+let theta = 0, omega = 0, target = null, drag = null, last = 0, shown = 0;
+const centre = () => { const r = phone.getBoundingClientRect(); return { x: r.left + r.width / 2, y: r.top + r.height / 2 }; };
+const angle = (e, c) => Math.atan2(e.clientY - c.y, e.clientX - c.x) * 180 / Math.PI;
+phone.addEventListener('pointerdown', (e) => {
+  const c = centre();
+  drag = { c, prev: angle(e, c), x: e.clientX, y: e.clientY, moved: false, spin: !full && isRound(now()), samples: [] };
+  if (drag.spin) { omega = 0; target = null; }
+  phone.setPointerCapture(e.pointerId);
+});
+phone.addEventListener('pointermove', (e) => {
+  if (!drag) return;
+  if (!drag.moved && Math.hypot(e.clientX - drag.x, e.clientY - drag.y) > 6) { drag.moved = true; drag.prev = angle(e, drag.c); if (drag.spin) phone.classList.add('held'); }
+  if (!drag.moved || !drag.spin) return;
+  const a = angle(e, drag.c); theta += ((a - drag.prev + 540) % 360) - 180; drag.prev = a;
+  drag.samples.push({ t: performance.now(), a: theta }); if (drag.samples.length > 6) drag.samples.shift();
+});
+phone.addEventListener('pointerup', (e) => {
+  if (!drag) return;
+  const d = drag; drag = null; phone.classList.remove('held');
+  const dx = e.clientX - d.x, dy = e.clientY - d.y;
+  if (!d.moved || (!d.spin && Math.hypot(dx, dy) < 40)) {
+    const y = (e.clientY - d.c.y) / (stage.clientHeight / 2);
+    if (full || Math.abs(y) < 0.4) togglePlay(); else go(y > 0 ? 1 : -1);
+    return;
+  }
+  if (d.spin) {
+    const a = d.samples[0], b = d.samples.at(-1);
+    if (!calm && a && b.t > a.t && performance.now() - b.t < 80) omega = Math.max(-1.6, Math.min(1.6, (b.a - a.a) / (b.t - a.t)));
+    return;
+  }
+  const r = isRound(now()) ? -shown * Math.PI / 180 : 0;       // measure the swipe against the level picture, not the glass
+  const wx = dx * Math.cos(r) - dy * Math.sin(r), wy = dx * Math.sin(r) + dy * Math.cos(r);
+  if (Math.abs(wy) >= Math.abs(wx)) go(wy < 0 ? 1 : -1);
+});
+phone.addEventListener('pointercancel', () => { drag = null; phone.classList.remove('held'); });
+let wheelAt = 0;
+stage.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const t = performance.now(), fresh = t - wheelAt > 180; wheelAt = t;      // one clip per scroll, however long the trackpad coasts
+  if (fresh && Math.abs(e.deltaY) > 3) go(e.deltaY > 0 ? 1 : -1);
+}, { passive: false });
+document.addEventListener('keydown', (e) => {
+  if (e.metaKey || e.ctrlKey || e.altKey || $('dates').open) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') go(1);
+  else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') go(-1);
+  else if (e.key === ' ' && e.target.tagName !== 'BUTTON') togglePlay();
+  else if (e.key === 'm') $('sound').click();
+  else if (e.key === 'r' && !full && isRound(now())) { target = (Math.round(theta / 90) + 1) * 90; omega = 0; }
+  else return;
+  e.preventDefault();
+});
+addEventListener('resize', measure);
+document.addEventListener('fullscreenchange', measure);
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !paused && order.length) cards[cur].video.play().catch(() => {}); });
+
+/* ---------- Tilt: gravity keeps the round picture level on a real phone ---------- */
+let gx = 0, gy = 0, got = false, flip = null;
+function onMotion(e) {
+  const g = e.accelerationIncludingGravity;
+  if (!g || g.x === null || g.y === null) return;
+  gx += (g.x - gx) * 0.18; gy += (g.y - gy) * 0.18; got = true;
+}
+async function startTilt() {                      // must run from a tap: iPhones ask for permission
+  const D = window.DeviceMotionEvent;
+  if (!D) return;
+  if (typeof D.requestPermission === 'function' && await D.requestPermission().catch(() => 'denied') !== 'granted') return say('Motion is off, so the picture will not turn with your phone. Swipe up for the next clip.');
+  addEventListener('devicemotion', onMotion);
+}
+$('start').addEventListener('click', () => {
+  $('start').hidden = true; startTilt();
+  cards[cur].video.play().catch(() => {});
+  document.documentElement.requestFullscreen?.().catch(() => {});
+  hint();
+});
+
+function tick(t) {
+  const dt = Math.min(40, t - last || 16); last = t;
+  let level = 0;
+  if (full) {
+    if (got && Math.hypot(gx, gy) > 2.5) {        // lying flat says nothing about roll: hold the last angle
+      const raw = Math.atan2(gx, gy) * 180 / Math.PI - (screen.orientation?.angle ?? window.orientation ?? 0);
+      if (flip === null) flip = Math.abs(((raw % 360) + 540) % 360 - 180) < 45 ? 0 : 180;      // iPhone and Android report opposite signs
+      shown += (((raw + flip - shown) % 360) + 540) % 360 - 180;
+    }
+    level = shown;
+  } else {
+    if (!(drag && drag.moved && drag.spin)) {
+      if (target !== null) { theta += (target - theta) * (calm ? 1 : 1 - Math.exp(-dt / 110)); if (Math.abs(target - theta) < 0.05) { theta = target; target = null; } }
+      else if (Math.abs(omega) > 0.012) { theta += omega * dt; omega *= Math.exp(-dt / 520); }
+      else { omega = 0; const n = Math.round(theta / 90) * 90, gap = n - theta; if (Math.abs(gap) <= 0.05) theta = n; else if (Math.abs(gap) < 24) theta += gap * (1 - Math.exp(-dt / 120)); }
+    }
+    phone.style.transform = `translate(-50%,-50%) rotate(${theta.toFixed(2)}deg)`;
+    level = -theta;
+  }
+  for (const c of cards) c.el.style.transform = `translate(-50%,-50%) rotate(${isRound(c.clip) ? level.toFixed(2) : 0}deg)`;
+  requestAnimationFrame(tick);
+}
+
+/* ---------- Start ---------- */
+function blank(title, note) { $('emptyTitle').textContent = title; $('emptyNote').textContent = note; $('empty').hidden = false; }
+async function boot() {
+  const res = await fetch('/api/library');
+  if (!res.ok) return blank('This library is private', 'Ask its owner for access.');
+  const lib = await res.json();
+  document.title = lib.title; roundView = lib.roundView; zone = lib.timeZone || undefined;
+  dateFmt = fmt({ weekday: 'short', month: 'short', day: 'numeric', year: 'numeric' }); timeFmt = fmt({ hour: 'numeric', minute: '2-digit' }); monthFmt = fmt({ month: 'short', year: 'numeric' });
+  all = lib.clips.sort((a, b) => a.t - b.t || (a.name < b.name ? -1 : 1));
+  if (!all.length) return blank('No clips yet', 'Add some from the admin page.');
+  const rounds = all.filter(isRound).length;
+  $('only').hidden = !rounds || rounds === all.length;                        // only useful when the library has both kinds
+  const linked = all.find((c) => '#' + c.name === location.hash);
+  setOrder(false); arrange(linked || all[Math.floor(Math.random() * all.length)]);
+  measure(); load(cards[0], now(), false);
+  cards.slice(1).forEach((c) => { c.el.style.visibility = 'hidden'; });
+  describe(); warmUp(); requestAnimationFrame(tick);
+  if (full && rounds) $('start').hidden = false; else hint();                 // no Spectacles clips, no motion request
+}
+boot().catch(() => blank('Could not load the library', 'Check your connection, then reload.'));

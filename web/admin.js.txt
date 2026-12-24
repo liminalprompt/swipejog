@@ -1,0 +1,141 @@
+import { scan, isSpectacles, cleanClip, clipName, eachLimit } from '/import.js';
+const $ = (id) => document.getElementById(id);
+const plural = (n, one, many = one + 's') => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+const gb = (n) => (n >= 1e9 ? (n / 1e9).toFixed(1) + ' GB' : (n / 1e6).toFixed(1) + ' MB');
+let lib = null, result = null, limit = 50;
+
+async function api(path, options = {}) {
+  const res = await fetch('/admin/api/' + path, options);
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && path !== 'login') { signInFirst(); }
+  if (!res.ok) throw new Error(data.error || 'That did not work. Try again.');
+  return data;
+}
+const send = (path, method, body) => api(path, { method, headers: { 'Content-Type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body) });
+const status = (msg) => { $('status').textContent = msg; };
+
+/* ---------- Sign in ---------- */
+function signInFirst(note = '') { $('app').hidden = true; $('login').hidden = false; $('loginNote').textContent = note; $('password').focus(); }
+$('loginForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try { await send('login', 'POST', { password: $('password').value }); $('password').value = ''; await load(); } catch (err) { $('loginNote').textContent = err.message; }
+});
+$('logout').addEventListener('click', async () => { await send('logout', 'POST'); signInFirst('Signed out.'); });
+
+/* ---------- Page ---------- */
+async function load() {
+  lib = await api('library');
+  $('login').hidden = true; $('app').hidden = false;
+  const s = lib.settings;
+  if (!s.timeZone) { s.timeZone = Intl.DateTimeFormat().resolvedOptions().timeZone; await send('settings', 'PUT', { timeZone: s.timeZone }); }
+  $('title').textContent = s.title; $('name').value = s.title; $('round').checked = s.roundView;
+  const zones = Intl.supportedValuesOf('timeZone');
+  $('zone').replaceChildren(...[...new Set([s.timeZone, ...zones])].map((z) => new Option(z.replace(/_/g, ' '), z, false, z === s.timeZone)));
+  document.querySelector(`[name=visibility][value=${s.visibility}]`).checked = true;
+  $('accessNote').textContent = lib.accessSeen ? 'It is on for this site.' : 'It is not on for this site yet, so nobody else could get in. The README has the steps.';
+  $('roundRow').hidden = !lib.clips.some(isSpectacles);
+  draw();
+}
+function draw() {
+  const clips = lib.clips.slice().sort((a, b) => b.t - a.t);
+  const when = new Intl.DateTimeFormat([], { dateStyle: 'medium', timeStyle: 'short', timeZone: lib.settings.timeZone });
+  $('count').textContent = plural(clips.length, 'clip');
+  $('used').textContent = clips.length ? `${gb(clips.reduce((n, c) => n + c.size, 0))} stored` : '';
+  $('list').replaceChildren(...clips.slice(0, limit).map((c) => {
+    const li = document.createElement('li'), who = document.createElement('a'), hide = document.createElement('button'), del = document.createElement('button');
+    li.className = c.hidden ? 'off' : ''; who.className = 'who'; who.href = '/clips/' + c.name; who.target = '_blank'; who.rel = 'noopener';
+    who.textContent = `${c.t ? when.format(new Date(c.t * 1000)) : 'Date unknown'} · ${gb(c.size)}${isSpectacles(c) ? ' · Spectacles' : ''}`;
+    hide.type = del.type = 'button'; hide.textContent = c.hidden ? 'Unhide' : 'Hide'; del.textContent = 'Delete';
+    hide.addEventListener('click', async () => {
+      hide.disabled = true;
+      try { await send(`clips/${c.name}/hidden`, c.hidden ? 'DELETE' : 'PUT'); c.hidden = !c.hidden; } catch (e) { status(e.message); }
+      draw();
+    });
+    del.addEventListener('click', async () => {
+      if (del.textContent === 'Delete') { del.textContent = 'Delete for good?'; setTimeout(() => { del.textContent = 'Delete'; }, 4000); return; }
+      del.disabled = true;
+      try { await send(`clips/${c.name}`, 'DELETE'); lib.clips = lib.clips.filter((x) => x !== c); } catch (e) { status(e.message); }
+      draw();
+    });
+    li.append(who, hide, del);
+    return li;
+  }));
+  $('more').hidden = clips.length <= limit;
+}
+$('more').addEventListener('click', () => { limit += 100; draw(); });
+
+async function save(change) {
+  try { lib.settings = (await send('settings', 'PUT', change)).settings; $('title').textContent = lib.settings.title; draw(); return true; } catch (e) { alert(e.message); return false; }
+}
+$('name').addEventListener('change', () => save({ title: $('name').value }));
+$('zone').addEventListener('change', () => save({ timeZone: $('zone').value }));
+$('round').addEventListener('change', () => save({ roundView: $('round').checked }));
+document.querySelectorAll('[name=visibility]').forEach((r) => r.addEventListener('change', async () => {
+  const before = lib.settings.visibility, shown = lib.clips.filter((c) => !c.hidden).length;
+  const sure = r.value !== 'public' || confirm(`Make ${plural(shown, 'clip')} public? Anyone with the link can watch and download them.`);
+  if (!sure || !(await save({ visibility: r.value }))) document.querySelector(`[name=visibility][value=${before}]`).checked = true;
+}));
+
+/* ---------- Import ---------- */
+function progress(done, total) { $('bar').hidden = false; $('bar').max = total; $('bar').value = done; }
+function working(on) { for (const id of ['files', 'folder', 'upload']) $(id).disabled = on; if (!on) $('bar').hidden = true; }
+function showProblems(list) {
+  $('problems').hidden = !list.length;
+  $('problems').firstElementChild.textContent = `${plural(list.length, 'file')} could not be used`;
+  $('problems').lastElementChild.replaceChildren(...list.slice(0, 200).map((p) => { const li = document.createElement('li'); li.textContent = p; return li; }));
+}
+const chosen = () => { const kind = document.querySelector('[name=kind]:checked').value; return kind === 'all' ? result.clips : result.clips.filter(isSpectacles); };
+function label() { const c = chosen(); $('upload').textContent = `Upload ${plural(c.length, 'clip')} (${gb(c.reduce((n, x) => n + x.size, 0))})`; $('upload').disabled = !c.length; }
+document.querySelectorAll('[name=kind]').forEach((r) => r.addEventListener('change', label));
+
+async function look(e) {
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  $('found').hidden = true; showProblems([]); working(true); status('Reading your export…');
+  try {
+    result = await scan(files, (d, t) => { progress(d, t); status(`Reading ${d} of ${t} videos…`); });
+  } catch (err) { status('Could not read that: ' + err.message); working(false); return; }
+  working(false); showProblems(result.problems);
+  if (!result.clips.length) { status('No videos found in that selection.'); return; }
+  const specs = result.clips.filter(isSpectacles).length, rest = result.clips.length - specs;
+  const notes = [];
+  if (result.tooBig) notes.push(`${plural(result.tooBig, 'video')} over 100 MB left out.`);
+  if (result.shift.hits && result.shift.offset) notes.push(`File times were ${Math.abs(result.shift.offset) / 3600} hours ${result.shift.offset > 0 ? 'late' : 'early'}, so they were corrected from Snapchat's index.`);
+  else if (!result.hasHistory) notes.push("Snapchat's memories_history.json was not in there, so dates come from the video files.");
+  $('summary').textContent = `Found ${plural(result.clips.length, 'video')}. ${notes.join(' ')}`;
+  $('kinds').hidden = !specs || !rest;
+  $('kindSpecs').textContent = `Spectacles only: ${plural(specs, 'clip')}`; $('kindAll').textContent = `Everything: ${plural(result.clips.length, 'clip')}`;
+  document.querySelector(`[name=kind][value=${specs && rest ? 'specs' : 'all'}]`).checked = true;
+  label(); $('found').hidden = false; status('');
+}
+$('files').addEventListener('change', look); $('folder').addEventListener('change', look);
+
+$('upload').addEventListener('click', async () => {
+  const clips = chosen(), have = new Set(lib.clips.map((c) => c.name)), failed = [];
+  let done = 0, sent = 0, skipped = 0, streak = 0, lock = null;
+  working(true); showProblems([]);
+  const awake = async () => { if (document.visibilityState === 'visible') lock = await navigator.wakeLock?.request('screen').catch(() => null); };
+  const leaving = (e) => e.preventDefault();
+  awake(); document.addEventListener('visibilitychange', awake); addEventListener('beforeunload', leaving);
+  await eachLimit(clips, 3, async (c) => {
+    if (streak >= 6) return;                     // signed out or offline: stop instead of failing on every clip
+    try {
+      const body = cleanClip(await c.open(), c), name = await clipName(body, c.time, c.name);
+      if (have.has(name)) skipped++;
+      else {
+        const put = () => api(`clips/${name}?t=${Math.round(c.time)}&w=${c.w}&h=${c.h}`, { method: 'PUT', body });
+        await put().catch(async () => { await new Promise((r) => setTimeout(r, 2000)); return put(); });
+        have.add(name); sent++;
+      }
+      streak = 0;
+    } catch (err) { failed.push(`${c.name}: ${err.message}`); streak++; }
+    progress(++done, clips.length); status(`Uploading ${done} of ${clips.length}. Keep this tab open.`);
+  });
+  document.removeEventListener('visibilitychange', awake); removeEventListener('beforeunload', leaving); lock?.release();
+  working(false); showProblems(failed);
+  if (!failed.length) $('found').hidden = true;
+  status(`${streak >= 6 ? 'Stopped, because uploads kept failing. ' : ''}Added ${plural(sent, 'clip')}${skipped ? `, ${skipped} already here` : ''}${failed.length ? `, ${failed.length} failed. Press upload again to retry them` : ''}.`);
+  await load().catch(() => {});
+});
+
+load().catch((e) => { if ($('login').hidden) signInFirst(e.message); });

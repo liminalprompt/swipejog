@@ -1,0 +1,216 @@
+// Reads a Snapchat Memories export in the browser: zip parts or unzipped folders, no installs.
+// Nothing here talks to the network. admin.js uploads what this file returns.
+
+export const MAX_BYTES = 100 * 1000 * 1000;
+const EPOCH_1904 = 2082844800;                   // MP4 counts seconds from 1904
+const text = (bytes) => new TextDecoder().decode(bytes);
+const view = async (blob) => new DataView(await blob.arrayBuffer());
+
+// When the file was last changed, from the zip's list: the exact time if it is there, else the clock time with no zone.
+function zipTime(dir, p) {
+  const from = p + 46 + dir.getUint16(p + 28, true), stop = from + dir.getUint16(p + 30, true);
+  for (let x = from; x + 4 <= stop; x += 4 + dir.getUint16(x + 2, true)) {
+    if (dir.getUint16(x, true) === 0x5455 && dir.getUint16(x + 2, true) >= 5 && dir.getUint8(x + 4) & 1) return dir.getUint32(x + 5, true);
+  }
+  const t = dir.getUint16(p + 12, true), d = dir.getUint16(p + 14, true);
+  return d ? Date.UTC(1980 + (d >> 9), ((d >> 5) & 15) - 1, d & 31, t >> 11, (t >> 5) & 63, (t & 31) * 2) / 1000 : 0;
+}
+
+/* ---------- Zip: list the files without reading the whole archive ---------- */
+export async function readZip(blob) {
+  const tailStart = Math.max(0, blob.size - 65557);
+  const tail = await view(blob.slice(tailStart));
+  let end = -1;
+  for (let i = tail.byteLength - 22; i >= 0; i--) if (tail.getUint32(i, true) === 0x06054b50) { end = i; break; }
+  if (end < 0) throw new Error('Not a zip file, or the download is incomplete.');
+  let size = tail.getUint32(end + 12, true), start = tail.getUint32(end + 16, true), count = tail.getUint16(end + 10, true);
+  if (size === 0xffffffff || start === 0xffffffff || count === 0xffff) {      // zip64, used past 4 GB
+    const at = tailStart + end - 20;
+    const locator = at >= 0 ? await view(blob.slice(at, at + 20)) : null;
+    if (!locator || locator.getUint32(0, true) !== 0x07064b50) throw new Error('This zip is damaged.');
+    const pos = Number(locator.getBigUint64(8, true));
+    const big = await view(blob.slice(pos, pos + 56));
+    if (big.getUint32(0, true) !== 0x06064b50) throw new Error('This zip is damaged.');
+    size = Number(big.getBigUint64(40, true)); start = Number(big.getBigUint64(48, true));
+  }
+  const dir = await view(blob.slice(start, start + size));
+  const files = [];
+  for (let p = 0; p + 46 <= dir.byteLength && dir.getUint32(p, true) === 0x02014b50;) {
+    const flags = dir.getUint16(p + 8, true), method = dir.getUint16(p + 10, true);
+    let packed = dir.getUint32(p + 20, true), full = dir.getUint32(p + 24, true), offset = dir.getUint32(p + 42, true);
+    const nameLen = dir.getUint16(p + 28, true), extraLen = dir.getUint16(p + 30, true), noteLen = dir.getUint16(p + 32, true);
+    const name = text(new Uint8Array(dir.buffer, p + 46, nameLen));
+    for (let x = p + 46 + nameLen, stop = x + extraLen; x + 4 <= stop;) {      // zip64 sizes live in an extra field
+      const id = dir.getUint16(x, true), len = dir.getUint16(x + 2, true);
+      if (id === 1) {
+        let q = x + 4;
+        if (full === 0xffffffff) { full = Number(dir.getBigUint64(q, true)); q += 8; }
+        if (packed === 0xffffffff) { packed = Number(dir.getBigUint64(q, true)); q += 8; }
+        if (offset === 0xffffffff) offset = Number(dir.getBigUint64(q, true));
+      }
+      x += 4 + len;
+    }
+    if (!name.endsWith('/') && !(flags & 1) && (method === 0 || method === 8)) {
+      files.push({
+        name, size: full, stamp: zipTime(dir, p),
+        async open() {
+          const head = await view(blob.slice(offset, offset + 30));
+          const from = offset + 30 + head.getUint16(26, true) + head.getUint16(28, true);
+          const data = blob.slice(from, from + packed);
+          return method === 0 ? data : new Response(data.stream().pipeThrough(new DecompressionStream('deflate-raw'))).blob();
+        },
+      });
+    }
+    p += 46 + nameLen + extraLen + noteLen;
+  }
+  return files;
+}
+
+/* ---------- MP4: capture time, picture size, and where the location tags sit ---------- */
+function* children(dv, from, to) {
+  for (let p = from; p + 8 <= to;) {
+    let size = dv.getUint32(p), head = 8;
+    if (size === 1) { size = Number(dv.getBigUint64(p + 8)); head = 16; }
+    if (size === 0) size = to - p;
+    if (size < head || p + size > to) return;
+    yield { type: String.fromCharCode(dv.getUint8(p + 4), dv.getUint8(p + 5), dv.getUint8(p + 6), dv.getUint8(p + 7)), at: p, head, size };
+    p += size;
+  }
+}
+export async function readClip(blob) {
+  const info = { time: 0, w: 0, h: 0, strip: [] };
+  const extras = ['udta', 'meta', 'uuid'];        // boxes that can hold GPS, device names and captions; none are needed to play
+  for (let p = 0; p + 8 <= blob.size;) {
+    const dv = await view(blob.slice(p, p + 16));
+    let size = dv.getUint32(0), head = 8;
+    if (size === 1 && dv.byteLength === 16) { size = Number(dv.getBigUint64(8)); head = 16; }
+    if (size === 0) size = blob.size - p;
+    if (size < head || p + size > blob.size) break;
+    const type = text(new Uint8Array(dv.buffer, 4, 4));
+    if (extras.includes(type)) info.strip.push({ at: p, head, size });
+    if (type === 'moov') {
+      const m = await view(blob.slice(p, p + size));
+      for (const box of children(m, head, size)) {
+        const body = box.at + box.head;
+        if (extras.includes(box.type)) info.strip.push({ at: p + box.at, head: box.head, size: box.size });
+        if (box.type === 'mvhd') {
+          const secs = m.getUint8(body) === 1 ? Number(m.getBigUint64(body + 4)) : m.getUint32(body + 4);
+          if (secs > EPOCH_1904) info.time = secs - EPOCH_1904;
+        }
+        if (box.type === 'trak') {
+          for (const t of children(m, body, box.at + box.size)) {
+            if (extras.includes(t.type)) info.strip.push({ at: p + t.at, head: t.head, size: t.size });
+            if (t.type !== 'tkhd') continue;
+            const b = t.at + t.head, v = m.getUint8(b) === 1 ? 12 : 0;
+            const w = m.getUint32(b + 76 + v) / 65536, h = m.getUint32(b + 80 + v) / 65536;
+            const sideways = m.getInt32(b + 40 + v) === 0 && m.getInt32(b + 44 + v) !== 0;
+            if (w && h && !info.w) { info.w = Math.round(sideways ? h : w); info.h = Math.round(sideways ? w : h); }
+          }
+        }
+      }
+    }
+    p += size;
+  }
+  return info;
+}
+// Blanks those boxes in place. Sizes stay the same, so the picture and sound are untouched.
+export function cleanClip(blob, info) {
+  const parts = [];
+  let p = 0;
+  for (const box of [...info.strip].sort((a, b) => a.at - b.at)) {
+    parts.push(blob.slice(p, box.at + 4), 'free', blob.slice(box.at + 8, box.at + box.head), new Uint8Array(box.size - box.head));
+    p = box.at + box.size;
+  }
+  parts.push(blob.slice(p));
+  return new Blob(parts, { type: blob.type });
+}
+
+/* ---------- Snapchat's index has the right capture times; the files are sometimes hours off ---------- */
+export function readHistory(source) {
+  const rows = JSON.parse(source)['Saved Media'] || [];
+  return rows.filter((r) => /video/i.test(r['Media Type'] || ''))
+    .map((r) => Date.parse(String(r.Date).replace(' UTC', 'Z').replace(' ', 'T')) / 1000)
+    .filter(Number.isFinite).sort((a, b) => a - b);
+}
+function nearest(sorted, t) {
+  let lo = 0, hi = sorted.length;
+  while (lo < hi) { const mid = (lo + hi) >> 1; if (sorted[mid] < t) lo = mid + 1; else hi = mid; }
+  const a = sorted[lo - 1], b = sorted[lo];
+  return a === undefined ? b : b === undefined || t - a <= b - t ? a : b;
+}
+const nameDay = (c) => { const m = /(\d{4}-\d{2}-\d{2})/.exec(c.name.split('/').pop()); return m ? Date.parse(m[1] + 'T12:00:00Z') / 1000 || 0 : 0; };
+// Spectacles forget the date when their battery runs flat, and then stamp clips years off. The date in the file name gives them away.
+// Those clips use the file's own modified time instead, if that fits the name.
+export function setTimes(clips, history) {
+  const fits = (t, c) => t > 0 && (!nameDay(c) || Math.abs(t - nameDay(c)) <= 2 * 86400);
+  const good = clips.filter((c) => fits(c.time, c)), rest = clips.filter((c) => !fits(c.time, c));
+  for (const c of rest) c.time = nameDay(c) && fits(c.stamp, c) ? c.stamp : 0;
+  const a = alignTimes(good, history), b = alignTimes(rest, history);
+  for (const c of rest) if (!c.time) c.time = nameDay(c);
+  return a.hits >= b.hits ? a : b;
+}
+// Finds the one offset that lines the files up with the index, then moves every clip by it.
+export function alignTimes(clips, history) {
+  const timed = clips.filter((c) => c.time);
+  let best = { offset: 0, hits: 0 };
+  if (history.length) {
+    for (const half of Array.from({ length: 57 }, (_, i) => i - 28).sort((a, b) => Math.abs(a) - Math.abs(b))) {
+      const offset = half * 1800;
+      const hits = timed.filter((c) => Math.abs(nearest(history, c.time - offset) - (c.time - offset)) <= 15).length;
+      if (hits > best.hits) best = { offset, hits };
+    }
+  }
+  if (best.hits < Math.max(3, timed.length * 0.3)) best = { offset: 0, hits: best.offset === 0 ? best.hits : 0 };
+  for (const c of timed) {
+    c.time -= best.offset;
+    if (!best.hits) continue;
+    const near = nearest(history, c.time);
+    if (Math.abs(near - c.time) <= 15) c.time = near;
+  }
+  return best;
+}
+
+export const isSpectacles = (c) => c.w >= 1000 && c.w === c.h;      // Spectacles save large square video; phones do not
+
+// The name comes from the content, so importing the same clip twice changes nothing.
+export async function clipName(blob, time, original) {
+  const hash = [...new Uint8Array(await crypto.subtle.digest('SHA-256', await blob.arrayBuffer()))].slice(0, 6).map((b) => b.toString(16).padStart(2, '0')).join('');
+  const [day, clock] = new Date(time * 1000).toISOString().split('T');
+  return `${day}_${clock.slice(0, 8).replace(/:/g, '')}_${hash}.${/\.mov$/i.test(original) ? 'mov' : 'mp4'}`;
+}
+
+export async function eachLimit(items, limit, fn) {
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => { while (next < items.length) { const i = next++; await fn(items[i], i); } }));
+}
+
+export async function scan(files, progress = () => {}) {
+  const found = [], problems = [];
+  let history = [];
+  for (const f of files) {
+    if (/\.zip$/i.test(f.name)) {
+      try { found.push(...await readZip(f)); } catch (e) { problems.push(`${f.name}: ${e.message}`); }
+    } else found.push({ name: f.webkitRelativePath || f.name, size: f.size, stamp: Math.floor((f.lastModified || 0) / 1000), open: async () => f });
+  }
+  const base = (n) => n.split('/').pop();
+  for (const f of found.filter((x) => base(x.name) === 'memories_history.json')) {
+    try { history = history.concat(readHistory(await (await f.open()).text())); } catch { problems.push(`${f.name}: could not be read`); }
+  }
+  history.sort((a, b) => a - b);
+  const videos = found.filter((f) => /\.(mp4|mov)$/i.test(f.name) && !base(f.name).startsWith('._') && !/-overlay\./i.test(f.name) && !f.name.startsWith('__MACOSX/'));
+  const clips = [];
+  let tooBig = 0, done = 0;
+  await eachLimit(videos, 4, async (f) => {
+    if (f.size > MAX_BYTES) tooBig++;
+    else {
+      try {
+        const info = await readClip(await f.open());
+        if (info.w) clips.push({ ...f, ...info }); else problems.push(`${f.name}: not a video this can read`);
+      } catch { problems.push(`${f.name}: could not be read`); }
+    }
+    progress(++done, videos.length);
+  });
+  const shift = setTimes(clips, history);
+  clips.sort((a, b) => a.time - b.time);
+  return { clips, tooBig, problems, shift, hasHistory: history.length > 0 };
+}

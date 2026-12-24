@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Library admin</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main id="login" hidden>
+  <h1>Sign in</h1>
+  <form id="loginForm" class="stack">
+    <label for="password">Admin password</label>
+    <input type="password" id="password" autocomplete="current-password" required>
+    <div class="row"><button class="primary">Sign in</button></div>
+    <p id="loginNote" role="status"></p>
+  </form>
+</main>
+<main id="app" hidden>
+  <div class="row between"><h1 id="title"></h1><div class="row"><a href="/">Open the viewer</a><button type="button" id="logout">Sign out</button></div></div>
+
+  <section>
+    <h2>Add clips</h2>
+    <p class="dim">Choose every part of your Snapchat export: the zip files as they came, or the unzipped folder. Your files are read on this computer, and only the clips you confirm are uploaded.</p>
+    <div class="row">
+      <label class="pick primary">Choose zips or videos<input type="file" id="files" accept=".zip,.mp4,.mov,.json" multiple></label>
+      <label class="pick">Choose a folder<input type="file" id="folder" webkitdirectory></label>
+    </div>
+    <div id="found" class="stack" hidden>
+      <p id="summary"></p>
+      <div id="kinds" class="stack">
+        <label class="choice"><input type="radio" name="kind" value="specs" checked><span id="kindSpecs"></span></label>
+        <label class="choice"><input type="radio" name="kind" value="all"><span id="kindAll"></span></label>
+      </div>
+      <div class="row"><button type="button" class="primary" id="upload"></button></div>
+    </div>
+    <progress id="bar" hidden></progress>
+    <p id="status" role="status"></p>
+    <details id="problems" hidden><summary></summary><ul></ul></details>
+  </section>
+
+  <section>
+    <h2>Who can watch</h2>
+    <label class="choice"><input type="radio" name="visibility" value="private"><span>Only me<span class="dim">Needs your admin password.</span></span></label>
+    <label class="choice"><input type="radio" name="visibility" value="access"><span>People I invite<span class="dim">Uses Cloudflare Access, where each person signs in with their email. <span id="accessNote"></span></span></span></label>
+    <label class="choice"><input type="radio" name="visibility" value="public"><span>Anyone with the link<span class="dim">Every clip that is not hidden, with its date and time, is open to the public.</span></span></label>
+  </section>
+
+  <section>
+    <h2>Look</h2>
+    <label class="stack">Library name<input type="text" id="name" maxlength="60"></label>
+    <label class="stack">Time zone for dates<select id="zone"></select></label>
+    <label class="choice" id="roundRow" hidden><input type="checkbox" id="round"><span>Round view for Spectacles clips<span class="dim">The picture stays level while the phone turns. Off plays them as plain square video.</span></span></label>
+  </section>
+
+  <section>
+    <div class="row between"><h2 id="count"></h2><span class="dim" id="used"></span></div>
+    <ul id="list"></ul>
+    <div class="row"><button type="button" id="more" hidden>Show more</button></div>
+  </section>
+</main>
+<script type="module" src="/admin.js"></script>
+</body>
+</html>

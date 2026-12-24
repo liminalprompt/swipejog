@@ -1,0 +1,20 @@
+{
+  "name": "swipejog",
+  "version": "0.1.0",
+  "description": "Turn a Snapchat Memories export into your own swipeable video library, with a round tilt view for Spectacles clips.",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "node --test"
+  },
+  "devDependencies": { "wrangler": "^4.177.0" },
+  "cloudflare": {
+    "bindings": {
+      "ADMIN_PASSWORD": { "description": "Pick a password of 12 or more characters. It opens /admin, where you add clips and choose who can watch." },
+      "CLIPS": { "description": "The R2 bucket that holds your videos." }
+    }
+  }
+}

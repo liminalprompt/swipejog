@@ -1,0 +1,10 @@
+node_modules/
+.wrangler/
+.dev.vars
+.env
+.DS_Store
+# Never commit clips or exports
+*.mp4
+*.mov
+*.zip
+memories_history.json

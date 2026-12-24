@@ -1,0 +1,14 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "swipejog",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "r2_buckets": [{ "binding": "CLIPS", "bucket_name": "swipejog-clips" }],
+  // Slows down password guessing on /admin.
+  "ratelimits": [{ "name": "LOGIN_LIMIT", "namespace_id": "71701", "simple": { "limit": 10, "period": 60 } }],
+  // The pages are bundled as text on purpose. Workers that use Static Assets do not receive
+  // ctx.access, which this app needs to confirm that Cloudflare Access signed the visitor in.
+  "rules": [{ "type": "Text", "globs": ["**/*.html", "**/*.css", "**/*.js.txt"], "fallthrough": true }]
+}
