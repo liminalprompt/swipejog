@@ -4,9 +4,7 @@
 
 Turn your Snapchat Memories export into your own swipeable video library, on your own Cloudflare account.
 
-![A phone turns on its side while the picture inside stays level, then swipes to the next clip](docs/viewer.gif)
-
-_The footage in these pictures is computer generated._
+<a href="https://swipejog.com"><img src="docs/swipejog.webp" width="320" alt="Swiping up through old Spectacles clips in Swipejog, then tapping the date to jump to another month"></a>
 
 - **Swipe up for the next clip.** Shuffle, or play by date. Tap the date to jump to any month.
 - **Made for Spectacles, fine without them.** Round clips fill the screen and stay level while you turn your phone. Other videos play normally. If your library has no Spectacles clips, the round view, its setting and the motion prompt never appear.
