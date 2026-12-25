@@ -77,48 +77,105 @@ function* children(dv, from, to) {
     p += size;
   }
 }
+const EXTRAS = ['udta', 'meta', 'uuid'];         // boxes that can hold GPS, device names and captions; none are needed to play
+const HOLDERS = ['mdia', 'minf', 'stbl', 'edts', 'dinf', 'mvex', 'traf'];
+const UNSAFE = 'has hidden data that could not be removed, so it was left out';
+function inside(dv, from, to) {                  // like children, but refuses a box it cannot read instead of stopping early
+  const list = [...children(dv, from, to)], end = list.length ? list.at(-1).at + list.at(-1).size : from;
+  if (to - end >= 8) throw new Error(UNSAFE);
+  return list;
+}
+function findExtras(dv, from, to, add) {
+  for (const b of inside(dv, from, to)) {
+    if (EXTRAS.includes(b.type)) add(b);
+    else if (HOLDERS.includes(b.type)) findExtras(dv, b.at + b.head, b.at + b.size, add);
+  }
+}
+// Where a track keeps its samples in the file, from its chunk tables.
+function samples(dv, track) {
+  const down = (box, type) => box && inside(dv, box.at + box.head, box.at + box.size).find((b) => b.type === type);
+  const table = down(down(down(track, 'mdia'), 'minf'), 'stbl');
+  if (!table) return [];
+  const get = (type) => { const b = down(table, type); return b && b.at + b.head; };
+  const chunks = get('stco') ?? get('co64'), wide = get('stco') === undefined, sizes = get('stsz'), runs = get('stsc');
+  if (chunks === undefined || !dv.getUint32(chunks + 4)) return [];
+  if (sizes === undefined || runs === undefined || !dv.getUint32(runs + 4)) throw new Error(UNSAFE);
+  const each = dv.getUint32(sizes + 4), total = dv.getUint32(sizes + 8), lastRun = dv.getUint32(runs + 4) - 1, out = [];
+  let run = 0, n = 0;
+  for (let c = 0; c < dv.getUint32(chunks + 4); c++) {
+    while (run < lastRun && dv.getUint32(runs + 8 + (run + 1) * 12) <= c + 1) run++;
+    let size = 0;
+    for (let k = dv.getUint32(runs + 12 + run * 12); k > 0 && n < total; k--, n++) size += each || dv.getUint32(sizes + 12 + n * 4);
+    if (size) out.push({ at: wide ? Number(dv.getBigUint64(chunks + 8 + c * 8)) : dv.getUint32(chunks + 8 + c * 4), size });
+  }
+  if (n < total) throw new Error(UNSAFE);
+  return out;
+}
 export async function readClip(blob) {
-  const info = { time: 0, w: 0, h: 0, strip: [] };
-  const extras = ['udta', 'meta', 'uuid'];        // boxes that can hold GPS, device names and captions; none are needed to play
+  const info = { time: 0, w: 0, h: 0, strip: [] }, media = [], hidden = [];
+  let dropped = false, pieces = false;
   for (let p = 0; p + 8 <= blob.size;) {
     const dv = await view(blob.slice(p, p + 16));
     let size = dv.getUint32(0), head = 8;
     if (size === 1 && dv.byteLength === 16) { size = Number(dv.getBigUint64(8)); head = 16; }
     if (size === 0) size = blob.size - p;
     if (size < head || p + size > blob.size) break;
-    const type = text(new Uint8Array(dv.buffer, 4, 4));
-    if (extras.includes(type)) info.strip.push({ at: p, head, size });
+    const type = text(new Uint8Array(dv.buffer, 4, 4)), at = p, add = (b) => info.strip.push({ at: at + b.at, head: b.head, size: b.size });
+    if (EXTRAS.includes(type)) info.strip.push({ at: p, head, size });
+    if (type === 'mdat') media.push({ from: p + head, to: p + size });
+    if (type === 'moof') { pieces = true; findExtras(await view(blob.slice(p, p + size)), head, size, add); }
     if (type === 'moov') {
-      const m = await view(blob.slice(p, p + size));
-      for (const box of children(m, head, size)) {
+      const m = await view(blob.slice(p, p + size)), boxes = inside(m, head, size), refs = [];
+      for (const box of boxes) {
         const body = box.at + box.head;
-        if (extras.includes(box.type)) info.strip.push({ at: p + box.at, head: box.head, size: box.size });
+        if (EXTRAS.includes(box.type)) add(box);
+        if (box.type === 'mvex') findExtras(m, body, box.at + box.size, add);
         if (box.type === 'mvhd') {
           const secs = m.getUint8(body) === 1 ? Number(m.getBigUint64(body + 4)) : m.getUint32(body + 4);
           if (secs > EPOCH_1904) info.time = secs - EPOCH_1904;
         }
         if (box.type === 'trak') {
-          for (const t of children(m, body, box.at + box.size)) {
-            if (extras.includes(t.type)) info.strip.push({ at: p + t.at, head: t.head, size: t.size });
-            if (t.type !== 'tkhd') continue;
-            const b = t.at + t.head, v = m.getUint8(b) === 1 ? 12 : 0;
-            const w = m.getUint32(b + 76 + v) / 65536, h = m.getUint32(b + 80 + v) / 65536;
-            const sideways = m.getInt32(b + 40 + v) === 0 && m.getInt32(b + 44 + v) !== 0;
-            if (w && h && !info.w) { info.w = Math.round(sideways ? h : w); info.h = Math.round(sideways ? w : h); }
+          const parts = inside(m, body, box.at + box.size), mdia = parts.find((t) => t.type === 'mdia');
+          const hdlr = mdia && inside(m, mdia.at + mdia.head, mdia.at + mdia.size).find((t) => t.type === 'hdlr');
+          const kind = hdlr ? text(new Uint8Array(m.buffer, hdlr.at + hdlr.head + 8, 4)) : '';
+          if (kind !== 'vide' && kind !== 'soun') {      // some cameras record GPS as a track of its own: blank the track and its data
+            dropped = true; add(box); hidden.push(...samples(m, box));
+            continue;
           }
+          findExtras(m, body, box.at + box.size, add);
+          refs.push(...parts.filter((t) => t.type === 'tref'));
+          const tkhd = parts.find((t) => t.type === 'tkhd');
+          if (!tkhd) continue;
+          const b = tkhd.at + tkhd.head, v = m.getUint8(b) === 1 ? 12 : 0;
+          const w = m.getUint32(b + 76 + v) / 65536, h = m.getUint32(b + 80 + v) / 65536;
+          const sideways = m.getInt32(b + 40 + v) === 0 && m.getInt32(b + 44 + v) !== 0;
+          if (w && h && !info.w) { info.w = Math.round(sideways ? h : w); info.h = Math.round(sideways ? w : h); }
         }
       }
+      if (dropped) refs.forEach(add);             // these may point at the blanked track
     }
     p += size;
   }
+  if (dropped && pieces) throw new Error(UNSAFE);  // a file in pieces lists its samples elsewhere
+  for (const s of hidden) {
+    if (!media.some((d) => s.at >= d.from && s.at + s.size <= d.to)) throw new Error(UNSAFE);
+    info.strip.push({ ...s, head: 0 });
+  }
   return info;
 }
-// Blanks those boxes in place. Sizes stay the same, so the picture and sound are untouched.
+// Blanks those boxes and samples in place. Sizes stay the same, so the picture and sound are untouched.
 export function cleanClip(blob, info) {
   const parts = [];
   let p = 0;
   for (const box of [...info.strip].sort((a, b) => a.at - b.at)) {
-    parts.push(blob.slice(p, box.at + 4), 'free', blob.slice(box.at + 8, box.at + box.head), new Uint8Array(box.size - box.head));
+    if (box.at < p) {                             // two samples can share the same bytes
+      const end = box.at + box.size;
+      if (end > p) { parts.push(new Uint8Array(end - p)); p = end; }
+      continue;
+    }
+    parts.push(blob.slice(p, box.at));
+    if (box.head) parts.push(blob.slice(box.at, box.at + 4), 'free', blob.slice(box.at + 8, box.at + box.head));
+    parts.push(new Uint8Array(box.size - box.head));
     p = box.at + box.size;
   }
   parts.push(blob.slice(p));
@@ -206,7 +263,7 @@ export async function scan(files, progress = () => {}) {
       try {
         const info = await readClip(await f.open());
         if (info.w) clips.push({ ...f, ...info }); else problems.push(`${f.name}: not a video this can read`);
-      } catch { problems.push(`${f.name}: could not be read`); }
+      } catch (e) { problems.push(`${f.name}: ${e.message === UNSAFE ? UNSAFE : 'could not be read'}`); }
     }
     progress(++done, videos.length);
   });

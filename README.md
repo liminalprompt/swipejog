@@ -53,7 +53,7 @@ npx wrangler secret put ADMIN_PASSWORD
 
 ### Sign in
 
-Your site is at `https://swipejog.<your-subdomain>.workers.dev`, or under the name you picked. Add `/admin` to the address and sign in with your password.
+Your site is at `https://swipejog.<your-subdomain>.workers.dev`, or under the name you picked. Add `/admin` to the address and sign in with your password. **Sign out** ends the session on every device.
 
 ## Add your clips
 
@@ -94,7 +94,7 @@ R2 includes 10 GB of storage a month for free and does not charge for downloads.
 ## Privacy
 
 - Files are read in your browser. Only the clips you confirm are uploaded, and only to your own bucket.
-- GPS and other embedded tags are blanked before upload. The picture and sound are not changed.
+- GPS and other embedded tags are blanked before upload, including location recorded as its own track. The picture and sound are not changed. A video with hidden data the importer cannot remove is left out.
 - Clips get new names made from their date and content, so Snapchat's file names are not published.
 - Dates and times are shown to anyone who can watch.
 - There is no analytics and nothing loads from other sites. Search engines are asked not to index the library.

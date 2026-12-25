@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHmac } from 'node:crypto';
 import { createApp } from '../src/app.js';
 
 const app = createApp({ viewerHtml: 'VIEWER', adminHtml: 'ADMIN', styleCss: '', viewerJs: '', adminJs: '', importJs: '' });
@@ -86,6 +87,32 @@ test('admin needs the right password, a real cookie and the same site', async ()
   assert.equal((await s.asAdmin(`/admin/api/clips/${A}`, { method: 'DELETE', headers: { Origin: 'https://evil.example' } })).status, 403);
   const cookie = (await login('a long enough password')).headers.get('Set-Cookie');
   for (const flag of ['HttpOnly', 'Secure', 'SameSite=Strict']) assert.ok(cookie.includes(flag));
+});
+
+test('a made-up cookie cannot be used to test passwords', async () => {
+  const s = await site(), expires = String(Date.now() + 9e9);
+  const mac = createHmac('sha256', 'a long enough password').update('session:' + expires).digest('hex');
+  assert.equal((await s.call('/admin/api/library', { headers: { Cookie: `sj_admin=${expires}.${mac}` } })).status, 401);
+  await s.env.CLIPS.delete('meta/session.json');                               // no key, no session
+  assert.equal((await s.asAdmin('/admin/api/library')).status, 401);
+});
+
+test('signing out ends every session, and only the owner can do it', async () => {
+  const s = await site(), out = (o) => s.call('/admin/api/logout', { method: 'POST', ...o });
+  assert.equal((await out()).status, 200);
+  assert.equal((await s.asAdmin('/admin/api/library')).status, 200);
+  assert.equal((await out({ headers: { Cookie: s.Cookie } })).status, 200);
+  assert.equal((await s.asAdmin('/admin/api/library')).status, 401);
+  assert.equal((await s.call('/admin/api/login', { method: 'POST', body: JSON.stringify({ password: 'a long enough password' }) })).status, 200);
+  assert.equal((await s.asAdmin('/admin/api/library')).status, 401);
+});
+
+test('two devices can be signed in, and a new password signs both out', async () => {
+  const s = await site();
+  const second = (await s.call('/admin/api/login', { method: 'POST', body: JSON.stringify({ password: 'a long enough password' }) })).headers.get('Set-Cookie').split(';')[0];
+  for (const Cookie of [s.Cookie, second]) assert.equal((await s.call('/admin/api/library', { headers: { Cookie } })).status, 200);
+  s.env.ADMIN_PASSWORD = 'another long password';
+  for (const Cookie of [s.Cookie, second]) assert.equal((await s.call('/admin/api/library', { headers: { Cookie } })).status, 401);
 });
 
 test('a missing, short or example password keeps admin shut', async () => {

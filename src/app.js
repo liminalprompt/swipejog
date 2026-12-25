@@ -1,5 +1,5 @@
 // Routes, sign-in and storage. No dependencies.
-// Everything lives in one R2 bucket: clips/<name> for videos, meta/state.json for settings.
+// Everything lives in one R2 bucket: clips/<name> for videos, meta/state.json for settings, meta/session.json for the sign-in key.
 
 const MAX_BYTES = 100 * 1000 * 1000;             // Cloudflare's request limit on the free plan
 const SESSION_DAYS = 30;
@@ -21,15 +21,28 @@ const reply = (body, type, status = 200, extra = {}) =>
 const json = (data, status = 200, extra) => reply(JSON.stringify(data), 'application/json', status, extra);
 const fail = (error, status) => json({ error }, status);
 
-/* ---------- Admin session: a signed cookie made from ADMIN_PASSWORD ---------- */
+/* ---------- Admin session: a signed cookie ----------
+   The key is random and never leaves the bucket, so a made-up cookie cannot be used to test passwords.
+   The password is mixed in, so changing it signs everyone out. Signing out replaces the key. */
 const enc = new TextEncoder();
 const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
 const passwordReady = (env) => typeof env.ADMIN_PASSWORD === 'string' && env.ADMIN_PASSWORD.length >= 12 && !env.ADMIN_PASSWORD.startsWith('change-me');
 
-async function sign(env, text) {
-  const key = await crypto.subtle.importKey('raw', enc.encode(env.ADMIN_PASSWORD), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+async function sign(secret, text) {
+  const key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return hex(await crypto.subtle.sign('HMAC', key, enc.encode(text)));
 }
+async function sessionKey(env) {
+  const obj = await env.CLIPS.get('meta/session.json');
+  const saved = obj ? await obj.json().catch(() => null) : null;
+  return saved && typeof saved.key === 'string' && /^[0-9a-f]{64}$/.test(saved.key) ? saved.key : null;
+}
+async function newSessionKey(env) {
+  const key = hex(crypto.getRandomValues(new Uint8Array(32)));
+  await env.CLIPS.put('meta/session.json', JSON.stringify({ key }), { httpMetadata: { contentType: 'application/json' } });
+  return key;
+}
+const signSession = (env, key, expires) => sign(key + env.ADMIN_PASSWORD, 'session:' + expires);
 function same(a, b) {                            // compares without stopping at the first difference
   if (a.length !== b.length) return false;
   let diff = 0;
@@ -40,7 +53,8 @@ async function isAdmin(req, env) {
   if (!passwordReady(env)) return false;
   const m = new RegExp(`(?:^|;\\s*)${COOKIE}=(\\d+)\\.([0-9a-f]{64})(?:;|$)`).exec(req.headers.get('Cookie') || '');
   if (!m || Number(m[1]) < Date.now()) return false;
-  return same(m[2], await sign(env, 'session:' + m[1]));
+  const key = await sessionKey(env);
+  return !!key && same(m[2], await signSession(env, key, m[1]));
 }
 async function signIn(req, env) {
   if (!passwordReady(env)) return fail('Set ADMIN_PASSWORD (12 or more characters) on this Worker first.', 503);
@@ -50,10 +64,17 @@ async function signIn(req, env) {
   }
   const body = await req.json().catch(() => null);
   const given = body && typeof body.password === 'string' ? body.password : '';
-  if (!same(await sign(env, 'password:' + given), await sign(env, 'password:' + env.ADMIN_PASSWORD))) return fail('That password is not right.', 401);
+  const once = hex(crypto.getRandomValues(new Uint8Array(32)));      // hashes both, so the comparison says nothing about length
+  if (!same(await sign(once, given), await sign(once, env.ADMIN_PASSWORD))) return fail('That password is not right.', 401);
+  const key = await sessionKey(env) || await newSessionKey(env);
   const expires = String(Date.now() + SESSION_DAYS * 86400000);
-  const cookie = `${COOKIE}=${expires}.${await sign(env, 'session:' + expires)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`;
+  const cookie = `${COOKIE}=${expires}.${await signSession(env, key, expires)}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_DAYS * 86400}`;
   return json({ ok: true }, 200, { 'Set-Cookie': cookie });
+}
+
+async function signOut(req, env) {               // only a signed-in owner can end the sessions, and it ends all of them
+  if (await isAdmin(req, env)) await newSessionKey(env);
+  return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
 }
 
 /* ---------- Settings and hidden clips ---------- */
@@ -178,7 +199,7 @@ export function createApp(files) {
       if (read && Object.hasOwn(statics, p)) return reply(statics[p][0], statics[p][1], 200, { 'Cache-Control': 'no-cache' });
       if (read && (p === '/admin' || p === '/admin/')) return reply(files.adminHtml, 'text/html; charset=utf-8');
       if (p === '/admin/api/login' && req.method === 'POST') return signIn(req, env);
-      if (p === '/admin/api/logout' && req.method === 'POST') return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
+      if (p === '/admin/api/logout' && req.method === 'POST') return signOut(req, env);
 
       const signedIn = await isAdmin(req, env);
       if (p.startsWith('/admin/api/')) {

@@ -8,12 +8,13 @@ const kit = await import('data:text/javascript;base64,' + Buffer.from(source).to
 
 const u32 = (n) => { const b = Buffer.alloc(4); b.writeUInt32BE(n >>> 0); return b; };
 const box = (type, ...body) => { const b = Buffer.concat(body); return Buffer.concat([u32(b.length + 8), Buffer.from(type, 'latin1'), b]); };
+const handler = (kind, ...more) => box('mdia', box('hdlr', u32(0), u32(0), Buffer.from(kind), Buffer.alloc(13)), ...more);
 function mp4({ time, w, h, sideways = false, gps = '' }) {
   const mvhd = box('mvhd', u32(0), u32(time ? time + 2082844800 : 0), Buffer.alloc(92));
   const matrix = Buffer.alloc(36); matrix.writeInt32BE(sideways ? 0 : 65536, 0); matrix.writeInt32BE(sideways ? 65536 : 0, 4);
   const tkhd = box('tkhd', u32(0), Buffer.alloc(36), matrix, u32(w * 65536), u32(h * 65536));
   const udta = gps ? [box('udta', box('\xa9xyz', Buffer.from(gps)))] : [];
-  return Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('mdat', Buffer.from('picture data')), box('moov', mvhd, box('trak', tkhd), ...udta)]);
+  return Buffer.concat([box('ftyp', Buffer.from('isom0000')), box('mdat', Buffer.from('picture data')), box('moov', mvhd, box('trak', tkhd, handler('vide')), ...udta)]);
 }
 function zip(files) {
   const parts = [], dir = []; let at = 0;
@@ -45,6 +46,37 @@ test('blanks GPS without changing the size or the picture', async () => {
   assert.equal(out.size, blob.size);
   assert.ok(!bytes.includes('+51.4779') && !bytes.includes('udta') && bytes.includes('picture data'));
   assert.equal((await kit.readClip(out)).time, T);
+});
+
+// A video with a second track that holds GPS samples, mixed in between the picture data as cameras do.
+function tracked({ wide = false, fixed = false, kind = 'meta', shift = 0, extra = [] } = {}) {
+  const ftyp = box('ftyp', Buffer.from('isom0000')), bits = ['PIC1', 'GPS-one', 'GPS-two', 'PIC2', 'GPS-six', 'PIC3'];
+  const start = ftyp.length + 8, at = (i) => start + bits.slice(0, i).join('').length + shift;
+  const off = [at(1), at(4)], table = wide ? box('co64', u32(0), u32(2), ...off.flatMap((n) => [u32(0), u32(n)])) : box('stco', u32(0), u32(2), ...off.map(u32));
+  const stbl = box('stbl', table, box('stsz', u32(0), u32(fixed ? 7 : 0), u32(3), ...(fixed ? [] : [7, 7, 7].map(u32))), box('stsc', u32(0), u32(2), ...[1, 2, 1, 2, 1, 1].map(u32)));
+  const size = [Buffer.alloc(40), u32(65536), Buffer.alloc(32), u32(1088 * 65536), u32(1088 * 65536)];
+  const moov = box('moov', box('trak', box('tkhd', ...size), box('tref', box('cdsc', u32(2))), handler('vide', box('udta', Buffer.from('GPS-deep')), box('minf', box('uuid', Buffer.from('GPS-deeper'))))),
+    box('trak', box('tkhd', Buffer.alloc(84)), handler(kind, box('minf', stbl))));
+  return Buffer.concat([ftyp, box('mdat', Buffer.from(bits.join(''))), moov, ...extra]);
+}
+test('blanks GPS kept as its own track or deep in the file, and leaves the picture', async () => {
+  for (const o of [{}, { wide: true }, { fixed: true }, { kind: 'camm' }]) {
+    const blob = new Blob([tracked(o)]), info = await kit.readClip(blob), out = kit.cleanClip(blob, info), bytes = Buffer.from(await out.arrayBuffer());
+    assert.equal(out.size, blob.size);
+    assert.ok(!bytes.includes('GPS') && !bytes.includes('cdsc'));
+    for (const part of ['PIC1', 'PIC2', 'PIC3']) assert.ok(bytes.includes(part));
+    assert.deepEqual([info.w, info.h], [1088, 1088]);
+    assert.equal((await kit.readClip(out)).strip.length, 0);
+  }
+  const sound = new Blob([tracked({ kind: 'soun' })]);
+  assert.ok(Buffer.from(await kit.cleanClip(sound, await kit.readClip(sound)).arrayBuffer()).includes('GPS-one'));   // sound samples are not touched
+});
+
+test('leaves out a video whose hidden data it cannot find', async () => {
+  const bad = [tracked({ shift: 9999 }), tracked({ extra: [box('moof', box('mfhd', u32(0)))] })];
+  const r = await kit.scan(bad.map((b, i) => new File([b], `${i}.mp4`)));
+  assert.equal(r.clips.length, 0);
+  assert.ok(r.problems.length === 2 && r.problems.every((p) => p.includes('hidden data')));
 });
 
 test('reads stored and compressed zip entries, ignoring overlays and Mac leftovers', async () => {
