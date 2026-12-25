@@ -20,7 +20,7 @@ $('loginForm').addEventListener('submit', async (e) => {
   e.preventDefault();
   try { await send('login', 'POST', { password: $('password').value }); $('password').value = ''; await load(); } catch (err) { $('loginNote').textContent = err.message; }
 });
-$('logout').addEventListener('click', async () => { await send('logout', 'POST'); signInFirst('Signed out.'); });
+$('logout').addEventListener('click', async () => { await send('logout', 'POST'); location.reload(); });      // a reload also drops clips this page still holds
 
 /* ---------- Page ---------- */
 async function load() {

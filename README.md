@@ -81,11 +81,11 @@ Set this under **Who can watch** in `/admin`.
 
 To go public later, pick **Anyone with the link** and turn Access off for the Worker.
 
-**Hide** in the clip list takes one clip out of the library without deleting it.
+**Hide** in the clip list takes one clip out of the library without deleting it. Hiding works at once. Visitors may wait about a minute to see clips you add or delete.
 
 ## Use your own domain
 
-Add the domain to Cloudflare. Then in the Worker's **Settings > Domains & Routes**, choose **Add > Custom Domain**. Without one, the `workers.dev` address is free and works the same way.
+Add the domain to Cloudflare. Then in the Worker's **Settings > Domains & Routes**, choose **Add > Custom Domain**. Without one, the `workers.dev` address is free and works the same way. The app sends visitors to `https://` and tells browsers to keep using it.
 
 ## What it costs
 

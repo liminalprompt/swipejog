@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
 import { createApp } from '../src/app.js';
 
-const app = createApp({ viewerHtml: 'VIEWER', adminHtml: 'ADMIN', styleCss: '', viewerJs: '', adminJs: '', importJs: '' });
 const A = '2020-01-01_200000_ba7816bf8f01.mp4', B = '2021-01-02_030405_0123456789ab.mp4';
 const ORIGIN = 'https://clips.example';
 
@@ -30,6 +29,7 @@ function bucket() {                               // just enough of R2
   };
 }
 async function site(extra = {}) {
+  const app = createApp({ viewerHtml: 'VIEWER', adminHtml: 'ADMIN', styleCss: '', viewerJs: '', adminJs: '', importJs: '' });
   const env = { CLIPS: bucket(), ADMIN_PASSWORD: 'a long enough password', ...extra };
   const call = (path, { method = 'GET', body, headers = {}, access } = {}) => app.fetch(new Request(ORIGIN + path, { method, body, headers: { Origin: ORIGIN, ...headers } }), env, access ? { access: {} } : {});
   const login = await call('/admin/api/login', { method: 'POST', body: JSON.stringify({ password: 'a long enough password' }) });
@@ -37,7 +37,7 @@ async function site(extra = {}) {
   const asAdmin = (path, o = {}) => call(path, { ...o, headers: { Cookie, ...o.headers } });
   const add = (name) => asAdmin(`/admin/api/clips/${name}?t=1577908800&w=1088&h=1088`, { method: 'PUT', body: '0123456789', headers: { 'Content-Length': '10' } });
   const visibility = (v) => asAdmin('/admin/api/settings', { method: 'PUT', body: JSON.stringify({ visibility: v }) });
-  return { env, call, asAdmin, add, visibility, Cookie };
+  return { app, env, call, asAdmin, add, visibility, Cookie };
 }
 
 test('a new library is private until the owner changes it', async () => {
@@ -145,4 +145,54 @@ test('refuses odd names and oversized clips', async () => {
   assert.equal((await s.add('holiday.mp4')).status, 404);
   const big = await s.asAdmin(`/admin/api/clips/${A}`, { method: 'PUT', body: 'x', headers: { 'Content-Length': '100000001' } });
   assert.equal(big.status, 413);
+});
+
+test('the login limit counts one IPv6 network as one visitor', async () => {
+  const keys = [], s = await site({ LOGIN_LIMIT: { limit: async ({ key }) => { keys.push(key); return { success: true }; } } });
+  const key = async (ip) => { await s.call('/admin/api/login', { method: 'POST', body: '{}', headers: ip ? { 'CF-Connecting-IP': ip } : {} }); return keys.at(-1); };
+  const one = await key('2001:db8:1:2::1');
+  for (const same of ['2001:db8:1:2:ffff:1:2:3', '2001:0DB8:0001:0002:0:0:0:9', '2001:db8:1:2::']) assert.equal(await key(same), one, same);
+  for (const other of ['2001:db8:1:3::1', '2001:db8::1', '::1', '203.0.113.5']) assert.notEqual(await key(other), one, other);
+  assert.notEqual(await key('203.0.113.5'), await key('203.0.113.6'));
+  assert.equal(await key('::ffff:203.0.113.5'), await key('203.0.113.5'));
+  assert.equal(await key(''), 'unknown');
+});
+
+test('a deployed site insists on https, and a local one does not', async () => {
+  const s = await site(), at = (url, o) => s.app.fetch(new Request(url, o), s.env, {});
+  const r = await at('http://clips.example/admin?x=1');
+  assert.deepEqual([r.status, r.headers.get('Location')], [301, 'https://clips.example/admin?x=1']);
+  const login = (origin) => at(origin + '/admin/api/login', { method: 'POST', headers: { Origin: origin }, body: JSON.stringify({ password: 'a long enough password' }) });
+  const refused = await login('http://clips.example');
+  assert.deepEqual([refused.status, refused.headers.get('Set-Cookie')], [403, null]);
+  assert.match((await s.call('/admin')).headers.get('Strict-Transport-Security'), /^max-age=\d+$/);
+  for (const here of ['http://localhost:8787', 'http://127.0.0.1:8787', 'http://[::1]:8787']) assert.equal((await login(here)).status, 200, here);
+});
+
+test('many visits read the clip list once, but hiding and closing work at once', async (t) => {
+  const s = await site(); await s.add(A); await s.add(B); await s.visibility('public');
+  let lists = 0; const real = s.env.CLIPS.list; s.env.CLIPS.list = (o) => { if (!o.cursor) lists++; return real(o); };
+  const names = async (call = s.call) => (await (await call('/api/library')).json()).clips.map((c) => c.name);
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
+  for (let i = 0; i < 50; i++) assert.deepEqual(await names(), [A, B]);
+  assert.equal(lists, 1);
+  await s.asAdmin(`/admin/api/clips/${B}/hidden`, { method: 'PUT' });
+  assert.deepEqual(await names(), [A]);
+  assert.equal(lists, 1);
+  assert.deepEqual(Object.keys((await (await s.call('/api/library')).json()).clips[0]).sort(), ['h', 'name', 't', 'w']);
+  await s.env.CLIPS.delete('clips/' + A);                                       // as if another server deleted it
+  assert.deepEqual((await (await s.asAdmin('/admin/api/library')).json()).clips.map((c) => c.name), [B]);
+  await s.add(A);
+  assert.deepEqual(await names(), [A]);
+  await s.env.CLIPS.delete('clips/' + A);
+  assert.deepEqual(await names(), [A]);                                         // still remembered
+  t.mock.timers.tick(61000);
+  assert.deepEqual(await names(), []);
+  await s.visibility('private');
+  assert.equal((await s.call('/api/library')).status, 403);
+});
+
+test('signing out asks the browser to drop saved clips', async () => {
+  const s = await site();
+  assert.equal((await s.asAdmin('/admin/api/logout', { method: 'POST' })).headers.get('Clear-Site-Data'), '"cache"');
 });

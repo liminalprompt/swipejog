@@ -3,6 +3,7 @@
 
 const MAX_BYTES = 100 * 1000 * 1000;             // Cloudflare's request limit on the free plan
 const SESSION_DAYS = 30;
+const LIST_SECONDS = 60;                         // how long visitors may be shown a remembered clip list
 const COOKIE = 'sj_admin';
 const NAME = /^\d{4}-\d{2}-\d{2}_\d{6}_[0-9a-f]{12}\.(mp4|mov)$/;
 const TYPES = { mp4: 'video/mp4', mov: 'video/quicktime' };
@@ -10,6 +11,7 @@ const VISIBILITY = ['private', 'access', 'public'];
 const DEFAULTS = { title: 'My library', visibility: 'private', roundView: true, timeZone: '', hidden: [] };
 
 const SECURITY = {
+  'Strict-Transport-Security': 'max-age=15552000',
   'X-Robots-Tag': 'noindex, nofollow',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
@@ -56,10 +58,20 @@ async function isAdmin(req, env) {
   const key = await sessionKey(env);
   return !!key && same(m[2], await signSession(env, key, m[1]));
 }
+// One IPv6 connection comes with a huge block of addresses, so count the block and not the address.
+function visitor(ip) {
+  if (!ip) return 'unknown';
+  if (!ip.includes(':')) return ip;
+  const v4 = /:(\d+\.\d+\.\d+\.\d+)$/.exec(ip);
+  if (v4) return v4[1];
+  const [left, right = []] = ip.split('::').map((s) => (s ? s.split(':') : []));
+  const all = [...left, ...Array(Math.max(0, 8 - left.length - right.length)).fill('0'), ...right];
+  return all.slice(0, 4).map((x) => parseInt(x, 16).toString(16)).join(':') + '::/64';
+}
 async function signIn(req, env) {
   if (!passwordReady(env)) return fail('Set ADMIN_PASSWORD (12 or more characters) on this Worker first.', 503);
   if (env.LOGIN_LIMIT) {
-    const { success } = await env.LOGIN_LIMIT.limit({ key: req.headers.get('CF-Connecting-IP') || 'unknown' });
+    const { success } = await env.LOGIN_LIMIT.limit({ key: visitor(req.headers.get('CF-Connecting-IP')) });
     if (!success) return fail('Too many tries. Wait a minute, then try again.', 429);
   }
   const body = await req.json().catch(() => null);
@@ -74,7 +86,8 @@ async function signIn(req, env) {
 
 async function signOut(req, env) {               // only a signed-in owner can end the sessions, and it ends all of them
   if (await isAdmin(req, env)) await newSessionKey(env);
-  return json({ ok: true }, 200, { 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
+  // Clips stay in the browser for an hour, so ask it to drop them too.
+  return json({ ok: true }, 200, { 'Clear-Site-Data': '"cache"', 'Set-Cookie': `${COOKIE}=; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=0` });
 }
 
 /* ---------- Settings and hidden clips ---------- */
@@ -141,13 +154,12 @@ async function serveClip(req, env, name) {
 }
 
 /* ---------- Admin API ---------- */
-async function admin(req, env, ctx, path) {
+async function admin(req, env, ctx, path, list) {
   if (path === 'library' && req.method === 'GET') {
     const { state } = await readState(env);
     const { hidden, ...settings } = state;
     const off = new Set(hidden);
-    const clips = await listClips(env);
-    for (const c of clips) c.hidden = off.has(c.name);
+    const clips = (await list.fresh(env)).map((c) => ({ ...c, hidden: off.has(c.name) }));
     return json({ settings, clips, accessSeen: !!ctx.access });
   }
   if (path === 'settings' && req.method === 'PUT') {
@@ -174,14 +186,26 @@ async function admin(req, env, ctx, path) {
         httpMetadata: { contentType: TYPES[name.split('.').pop()] },
         customMetadata: { t: whole('t'), w: whole('w'), h: whole('h') },
       });
+      list.forget();
       return json({ name }, 201);
     }
-    if (!m[2] && req.method === 'DELETE') { await env.CLIPS.delete('clips/' + name); return json({ removed: name }); }
+    if (!m[2] && req.method === 'DELETE') { await env.CLIPS.delete('clips/' + name); list.forget(); return json({ removed: name }); }
   }
   return fail('Not found.', 404);
 }
 
+// Only a deployed site has a real host name. On your own computer it is localhost or an address.
+const local = (host) => /^localhost$|\.localhost$|^[\d.]+$|^\[/.test(host);
+
 export function createApp(files) {
+  // Remembers the clip list for a short time, so a busy public library does not list the bucket on every visit.
+  // Hidden clips and who can watch are never remembered: those are read again for every request.
+  let kept = null;
+  const list = {
+    fresh: async (env) => { const clips = await listClips(env); kept = { clips, until: Date.now() + LIST_SECONDS * 1000 }; return clips; },
+    recent: async (env) => (kept && Date.now() < kept.until ? kept.clips : list.fresh(env)),
+    forget: () => { kept = null; },
+  };
   const statics = {
     '/style.css': [files.styleCss, 'text/css; charset=utf-8'],
     '/viewer.js': [files.viewerJs, 'text/javascript; charset=utf-8'],
@@ -193,6 +217,11 @@ export function createApp(files) {
       const url = new URL(req.url);
       const p = url.pathname;
       const read = req.method === 'GET' || req.method === 'HEAD';
+      if (url.protocol === 'http:' && !local(url.hostname)) {
+        if (!read) return fail('Open this site with https:// first.', 403);
+        url.protocol = 'https:';
+        return Response.redirect(url.href, 301);
+      }
       if (!read && req.headers.get('Origin') !== url.origin) return fail('Cross-site request refused.', 403);
 
       // The page code holds no personal data, so it is served to anyone.
@@ -205,7 +234,7 @@ export function createApp(files) {
       if (p.startsWith('/admin/api/')) {
         if (!passwordReady(env)) return fail('Set ADMIN_PASSWORD (12 or more characters) on this Worker first.', 503);
         if (!signedIn) return fail('Sign in first.', 401);
-        try { return await admin(req, env, ctx, p.slice(11)); } catch (e) { console.error(e); return fail('Something went wrong. Try again.', 500); }
+        try { return await admin(req, env, ctx, p.slice(11), list); } catch (e) { console.error(e); return fail('Something went wrong. Try again.', 500); }
       }
 
       // Everything below is the library itself: check who can watch before answering.
@@ -222,7 +251,7 @@ export function createApp(files) {
       }
       const off = new Set(state.hidden);
       if (p === '/api/library') {
-        const clips = (await listClips(env)).filter((c) => !off.has(c.name));
+        const clips = (await (signedIn ? list.fresh(env) : list.recent(env))).filter((c) => !off.has(c.name));
         return json({ title: state.title, roundView: state.roundView, timeZone: state.timeZone, clips: clips.map(({ size, ...c }) => c) });
       }
       const m = /^\/clips\/([^/]+)$/.exec(p);
